@@ -30,7 +30,7 @@
 import { scoreCafe } from './score.js';
 import { escapeHtml, icon, ICONS, trapFocus, closeOnOutsideClick } from './ui.js';
 import { load, save } from './store.js';
-import { t, tHtml, inEnglish, lines, moodLabel, featureLabel, priceLabel, reasonText, getLang, num } from './i18n.js';
+import { t, tHtml, inEnglish, listOr, lines, moodLabel, featureLabel, priceLabel, reasonText, getLang, num } from './i18n.js';
 import { track } from './track.js';
 
 
@@ -434,7 +434,8 @@ function resultChips() {
 
 // When nothing fits, offer to drop whichever filters are switched on.
 // `fixes` are must-haves that bring cafés back when dropped (see mustHaveFixes).
-function relaxChips(fixes = []) {
+// `first` are the actions that answer the real reason (see whyNone), so they lead.
+function relaxChips(fixes = [], first = []) {
   const chips = fixes.map((fix) => ({
     label: () => t('chat.chipWithout', { name: featureLabel(fix.key) }),
     action: 'relax-feature',
@@ -445,6 +446,7 @@ function relaxChips(fixes = []) {
   if (convo.prefs.nearStation) chips.push({ label: () => t('chat.chipStationOrNot'), action: 'relax-station' });
   if (convo.prefs.openNow) chips.push({ label: () => t('chat.chipAnyTime'), action: 'relax-open' });
   if (convo.excluded.size > 0) chips.push({ label: () => t('chat.chipEarlier'), action: 'relax-excluded' });
+  chips.sort((a, b) => first.includes(b.action) - first.includes(a.action));
   chips.push({ label: () => t('chat.chipRestart'), action: 'restart' });
   return chips;
 }
@@ -518,7 +520,7 @@ function runChip(chip) {
       convo.prefs.zone = 'Anywhere';
       return showResults(t('chat.relaxZone'));
     case 'relax-price':
-      convo.prefs.maxPrice = 3;
+      convo.prefs = LOOSEN.price(convo.prefs);
       return showResults(t('chat.relaxPrice'));
     case 'relax-station':
       convo.prefs.nearStation = false;
@@ -663,13 +665,28 @@ const nameOrder = new Intl.Collator('en', { sensitivity: 'base' });
 
 function rank(prefs) {
   return options.cafes
-    .filter((cafe) => options.passesFilters(cafe, prefs) && !convo.excluded.has(cafe.id))
-    .filter((cafe) => hasSomethingAskedFor(cafe, prefs))
+    .filter((cafe) => fits(cafe, prefs) && !convo.excluded.has(cafe.id))
     .map((cafe) => {
       const { score = 0, reasons = [] } = scoreCafe(cafe, prefs) || {};
       return { cafe, score, reasons };
     })
     .sort((a, b) => b.score - a.score || nameOrder.compare(a.cafe.name, b.cafe.name));
+}
+
+function fits(cafe, prefs) {
+  return options.passesFilters(cafe, prefs) && hasSomethingAskedFor(cafe, prefs);
+}
+
+// The cafés to suggest. "Not expensive" asks for the Budget mood and up to ฿฿,
+// but only ฿ cafés have that tag. If none of those fit, any café within the
+// price limit is still a good answer.
+function findCafes(prefs) {
+  const ranked = rank(prefs);
+  return ranked.length === 0 && prefs.maxPrice < 3 ? rank(withoutBudgetTag(prefs)) : ranked;
+}
+
+function withoutBudgetTag(prefs) {
+  return { ...prefs, moods: prefs.moods.filter((mood) => mood !== 'budget') };
 }
 
 // The finder lists every café that passes the filters, best first. The
@@ -702,22 +719,123 @@ function mustHaveFixes(prefs) {
   return fixes.length > 0 ? fixes : features.map((key) => ({ key, count: 0 }));
 }
 
-// What the barista says when nothing fits. When the must-haves are the reason,
-// it names them: "No café in Ari & Phaya Thai has Rooftop. Want me to drop it?"
-function noneLine(fixes) {
-  if (fixes.length === 0) return `${say('none')} ${t('chat.dropSomething')}`;
+// For a search with no results: the cafés that fit everything except one
+// must-have, as { missing, ranked }, or null if there aren't any. "quiet cheap
+// place in Ari to study" finds the cheap Ari café that's good for studying, and
+// the barista says it isn't tagged "Quiet". They need every mood you asked for,
+// and the match % still counts the missing must-have against them.
+function closestMatches(prefs, fixes) {
+  for (const { key, count } of fixes) {
+    const features = prefs.features.filter((other) => other !== key);
+    // With no other mood or must-have left, "closest" would mean any café in the area
+    if (count === 0 || prefs.moods.length + features.length === 0) continue;
+    const ranked = rank({ ...prefs, features })
+      .filter(({ cafe }) => prefs.moods.every((mood) => cafe.moods.includes(mood)))
+      .map(({ cafe }) => ({ cafe, ...scoreCafe(cafe, prefs) }));
+    if (ranked.length > 0) return { missing: key, ranked };
+  }
+  return null;
+}
+
+// Prefs with one filter switched off. "Any price" takes the Budget mood away
+// too (like "not cheap" does): it's the ฿ tag, so keeping it would still leave
+// nothing in areas where every café is ฿฿ or more.
+const LOOSEN = {
+  price: (p) => ({ ...withoutBudgetTag(p), maxPrice: 3 }),
+  station: (p) => ({ ...p, nearStation: false }),
+  open: (p) => ({ ...p, openNow: false }),
+};
+
+// For a search with no results: the real reason, checked against the data.
+//   { type: 'seen' }     cafés do fit, but "somewhere else" left them all out
+//   { type: 'filters' }  `count` cafés have what you asked for, but not at this
+//                        price, near a station or open now. `filters` is the
+//                        fewest of those that have to go before any café fits.
+//   { type: 'tags' }     no café there has those must-haves (or moods) at all
+// `actions` are the chips that fix it.
+function whyNone(prefs) {
+  const countFits = (p) => options.cafes.filter((cafe) => fits(cafe, p)).length;
+  if (countFits(prefs) > 0 || (prefs.maxPrice < 3 && countFits(withoutBudgetTag(prefs)) > 0)) {
+    return { type: 'seen', actions: ['relax-excluded'] };
+  }
+
+  const active = [];
+  if (prefs.maxPrice < 3) active.push('price');
+  if (prefs.nearStation) active.push('station');
+  if (prefs.openNow) active.push('open');
+
+  // Every mix of the active filters: price, station, price + station...
+  const mixes = active.reduce((sets, key) => [...sets, ...sets.map((set) => [...set, key])], [[]]).slice(1);
+  const [best] = mixes
+    .map((filters) => ({ filters, count: countFits(filters.reduce((p, key) => LOOSEN[key](p), prefs)) }))
+    .filter((mix) => mix.count > 0)
+    .sort((a, b) => a.filters.length - b.filters.length || b.count - a.count);
+  if (best) {
+    return {
+      type: 'filters',
+      ...best,
+      others: active.filter((key) => !best.filters.includes(key)),
+      actions: best.filters.map((key) => `relax-${key}`),
+    };
+  }
+  return { type: 'tags', actions: prefs.features.length > 0 ? ['relax-feature'] : ['relax-zone'] };
+}
+
+// What the barista says when nothing fits: the reason, then a question.
+//   "No café in Ari & Phaya Thai has Rooftop. Want me to drop it?"
+//   "There are 4 cafés in Thonglor with “Quiet”, but they all cost more than ฿.
+//    Shall I look at any price?"
+// With a closest match to show, that comes after the reason instead of the question.
+function noneLine(why, fixes, closest) {
   const p = convo.prefs;
-  const names = p.features.map(featureLabel).join(' + ');
   const where = p.zone === 'Anywhere' ? '' : t('chat.in', { zone: p.zone });
-  let what = t('chat.dropOne');
-  if (p.features.length === 1) what = t('chat.dropIt');
-  else if (fixes[0].count === 0) what = t('chat.dropCouple');
-  return t('chat.noneHas', { where, names, what });
+  const features = p.features.map(featureLabel).join(' + ');
+  // When the price is (part of) the reason, the Budget mood isn't a tag to look for
+  const aboutPrice = p.maxPrice < 3 && (why.type === 'tags' || why.filters?.includes('price'));
+  const moods = listOr((aboutPrice ? withoutBudgetTag(p) : p).moods.map((mood) => `“${moodLabel(mood)}”`));
+  let reason;
+  let question;
+
+  if (why.type === 'seen') {
+    reason = t('chat.seenAll');
+    question = t('chat.askEarlier');
+  } else if (why.type === 'filters') {
+    const price = '฿'.repeat(p.maxPrice);
+    const filterName = {
+      price: t('chat.upTo', { price }),
+      station: t('chat.nearStation'),
+      open: t('chat.openNow'),
+    };
+    let having = '';
+    if (features) having = t('chat.having', { names: features });
+    else if (moods) having = t('chat.tagged', { names: moods });
+    const [only] = why.filters;
+    const one = why.filters.length === 1;
+    reason = t('chat.butReason', {
+      n: why.count,
+      where,
+      having,
+      also: why.others.length > 0 ? ` (${why.others.map((key) => filterName[key]).join(', ')})` : '',
+      but: t(one ? `chat.but.${only}` : 'chat.but.several', {
+        n: why.count, price, list: why.filters.map((key) => filterName[key]).join(' + '),
+      }),
+    });
+    question = t(one ? `chat.ask.${only}` : 'chat.dropSomething');
+  } else if (features) {
+    reason = t('chat.noneHas', { where, names: features });
+    if (fixes.length === 0) question = t('chat.dropSomething');
+    else if (p.features.length === 1) question = t('chat.dropIt');
+    else question = t(fixes[0].count === 0 ? 'chat.dropCouple' : 'chat.dropOne');
+  } else {
+    reason = t('chat.noneTagged', { where, names: moods });
+    question = t('chat.ask.zone');
+  }
+  return `${reason} ${closest ? t('chat.closest', { name: featureLabel(closest.missing) }) : question}`;
 }
 
 async function showResults(intro = say('results')) {
   convo.step = 'results';
-  convo.ranked = rank(convo.prefs);
+  convo.ranked = findCafes(convo.prefs);
   convo.shownCount = 0;
   save('chatPrefs', convo.prefs); // so next visit can "pick up where we left off"
   searches.push(copyPrefs(convo.prefs));
@@ -725,16 +843,27 @@ async function showResults(intro = say('results')) {
 
   if (convo.ranked.length === 0) {
     const fixes = mustHaveFixes(convo.prefs);
+    const closest = closestMatches(convo.prefs, fixes);
+    const why = whyNone(convo.prefs);
     // "Here's what I'd pour for you." makes no sense before "no café has...",
     // so the default results line is left out (lines like "Cheaper it is." stay)
     const lead = lines('chat.results').includes(intro) ? '' : `${intro} `;
     // Nothing of ours fits, but a chain nearby might do. Its chip goes after
-    // the "Without …" chips (those are the main way out), before "Start over".
+    // the ones that loosen the search (those are the main way out), before "Start over".
     const chains = await chainsHtml(convo.prefs);
-    const chips = relaxChips(fixes);
+    const chips = relaxChips(fixes, why.actions);
     if (chains) chips.splice(chips.length - 1, 0, { label: () => t('chat.chipChains'), action: 'chains' });
+    const line = noneLine(why, fixes, closest);
+    let cards = '';
+    if (closest) {
+      // Kept as the current list, so "more" and "somewhere else" work on these too
+      convo.ranked = closest.ranked;
+      const nearest = closest.ranked.slice(0, RESULTS_PER_PAGE);
+      convo.shownCount = nearest.length;
+      cards = miniCardsHtml(nearest, searchIndex);
+    }
     return barista(
-      `<p>${escapeHtml(lead + noneLine(fixes))}</p>${orderHtml(convo.prefs)}${chains}`,
+      `<p>${escapeHtml(lead + line)}</p>${orderHtml(convo.prefs)}${cards}${chains}`,
       chips,
     );
   }
